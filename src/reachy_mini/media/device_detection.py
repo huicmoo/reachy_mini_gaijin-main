@@ -36,8 +36,16 @@ _logger = logging.getLogger(__name__)
 # Default camera name priority order used by ``find_video_device``.
 DEFAULT_CAM_NAMES: Sequence[str] = ("Reachy", "Arducam_12MP", "imx708")
 
-# Default target name for audio device detection.
-DEFAULT_AUDIO_TARGET: str = "Reachy Mini Audio"
+# Default target names for audio device detection (priority order).
+# Supports both the original Reachy Mini Audio and SSS1629A5 USB PnP Audio Device.
+DEFAULT_AUDIO_TARGETS: Sequence[str] = (
+    "Reachy Mini Audio",
+    "USB PnP Audio Device",
+    "USB Audio",
+)
+
+# Kept for backward compatibility — references the first (highest-priority) target.
+DEFAULT_AUDIO_TARGET: str = DEFAULT_AUDIO_TARGETS[0]
 
 
 @dataclass
@@ -297,12 +305,14 @@ def find_audio_device(
     device_type: str,
     current_platform: str | None = None,
     target_name: str = DEFAULT_AUDIO_TARGET,
+    target_names: Sequence[str] | None = None,
 ) -> Optional[str]:
     """Find the Reachy Mini audio device identifier from a device list.
 
     Iterates *devices* looking for one whose :attr:`DeviceInfo.display_name`
-    contains *target_name*.  Monitor and loopback sources are skipped.
-    The returned identifier is platform-specific:
+    contains *target_name*.  When *target_names* is given, each name is tried
+    in priority order until a match is found.  Monitor and loopback sources
+    are skipped.  The returned identifier is platform-specific:
 
     * **PipeWire** — ``node.name`` property.
     * **Windows WASAPI** — ``device.id`` property (non-loopback).
@@ -318,7 +328,10 @@ def find_audio_device(
         current_platform: Value of :func:`platform.system` (e.g.
             ``"Linux"``, ``"Windows"``, ``"Darwin"``).  Defaults to the
             current host platform when ``None``.
-        target_name: Substring to match in display names.
+        target_name: Substring to match in display names (legacy single-
+            target interface).
+        target_names: Ordered list of name substrings to try.  Defaults to
+            :data:`DEFAULT_AUDIO_TARGETS` when ``None``.
 
     Returns:
         The platform-specific device identifier, or ``None`` if no
@@ -328,71 +341,79 @@ def find_audio_device(
     if current_platform is None:
         current_platform = platform.system()
 
-    for device in devices:
-        if target_name not in device.display_name:
-            continue
+    # Build the list of target names to try in priority order.
+    names_to_try: Sequence[str]
+    if target_names is not None:
+        names_to_try = target_names
+    elif target_name != DEFAULT_AUDIO_TARGET:
+        # Caller explicitly passed a non-default single target.
+        names_to_try = (target_name,)
+    else:
+        names_to_try = DEFAULT_AUDIO_TARGETS
 
-        props = device.properties
+    for name_fragment in names_to_try:
+        for device in devices:
+            if name_fragment not in device.display_name:
+                continue
 
-        match current_platform:
-            case "Linux":
-                # Skip PulseAudio monitor sources (e.g. "Monitor of …").
-                if props.get("device.class") == "monitor":
-                    continue
-                # PipeWire exposes node.name; preferred when available.
-                if "node.name" in props:
-                    node_name = props["node.name"]
-                    _logger.debug("Found audio %s device: %s", device_type, node_name)
-                    return node_name
-                # PulseAudio fallback: construct from udev.id + profile.
-                udev_id = props.get("udev.id")
-                profile = props.get("device.profile.name")
-                if udev_id and profile:
-                    prefix = "alsa_output" if device_type == "Sink" else "alsa_input"
-                    pa_device = f"{prefix}.{udev_id}.{profile}"
+            props = device.properties
+
+            match current_platform:
+                case "Linux":
+                    # Skip PulseAudio monitor sources (e.g. "Monitor of …").
+                    if props.get("device.class") == "monitor":
+                        continue
+                    # PipeWire exposes node.name; preferred when available.
+                    if "node.name" in props:
+                        node_name = props["node.name"]
+                        _logger.debug("Found audio %s device: %s", device_type, node_name)
+                        return node_name
+                    # PulseAudio fallback: construct from udev.id + profile.
+                    udev_id = props.get("udev.id")
+                    profile = props.get("device.profile.name")
+                    if udev_id and profile:
+                        prefix = "alsa_output" if device_type == "Sink" else "alsa_input"
+                        pa_device = f"{prefix}.{udev_id}.{profile}"
+                        _logger.debug(
+                            "Found audio %s device (PulseAudio): %s",
+                            device_type,
+                            pa_device,
+                        )
+                        return pa_device
+                    # Raw ALSA fallback.
+                    if "device.string" in props:
+                        device_id = props["device.string"]
+                        _logger.debug(
+                            "Found audio %s device (ALSA): %s",
+                            device_type,
+                            device_id,
+                        )
+                        return device_id
+                case "Windows":
+                    if props.get("device.api") != "wasapi2":
+                        continue
+                    # Skip loopback capture devices when looking for a real source.
+                    if (
+                        device_type == "Source"
+                        and props.get("wasapi2.device.loopback", "false").lower() == "true"
+                    ):
+                        continue
+                    device_id = props.get("device.id", "")
                     _logger.debug(
-                        "Found audio %s device (PulseAudio): %s",
-                        device_type,
-                        pa_device,
-                    )
-                    return pa_device
-                # Raw ALSA fallback.
-                if "device.string" in props:
-                    device_id = props["device.string"]
-                    _logger.debug(
-                        "Found audio %s device (ALSA): %s",
-                        device_type,
-                        device_id,
+                        "Found audio %s device (WASAPI): %s", device_type, device_id
                     )
                     return device_id
-            case "Windows":
-                if props.get("device.api") != "wasapi2":
-                    continue
-                # Skip loopback capture devices when looking for a real source.
-                # Use .lower() because the live GStreamer API returns Python bools
-                # whose str() representation is "True"/"False" (capital), while the
-                # text dump from gst-device-monitor uses lowercase "true"/"false".
-                if (
-                    device_type == "Source"
-                    and props.get("wasapi2.device.loopback", "false").lower() == "true"
-                ):
-                    continue
-                device_id = props.get("device.id", "")
-                _logger.debug(
-                    "Found audio %s device (WASAPI): %s", device_type, device_id
-                )
-                return device_id
-            case "Darwin":
-                if "unique-id" in props:
-                    device_id = props["unique-id"]
-                    _logger.debug(
-                        "Found audio %s device (CoreAudio): %s",
-                        device_type,
-                        device_id,
-                    )
-                    return device_id
+                case "Darwin":
+                    if "unique-id" in props:
+                        device_id = props["unique-id"]
+                        _logger.debug(
+                            "Found audio %s device (CoreAudio): %s",
+                            device_type,
+                            device_id,
+                        )
+                        return device_id
 
-    _logger.warning("No %s %s card found.", target_name, device_type)
+    _logger.warning("No audio %s card found matching any of: %s", device_type, list(names_to_try))
     return None
 
 

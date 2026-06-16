@@ -57,15 +57,20 @@ def _process_card_number_output(output: str) -> int:
     """
     lines = output.split("\n")
     for line in lines:
-        if "reachy mini audio" in line.lower():
+        line_lower = line.lower()
+        if "reachy mini audio" in line_lower:
             card_number = line.split(" ")[1].split(":")[0]
             logging.debug(f"Found Reachy Mini Audio sound card: {card_number}")
             return int(card_number)
-        elif "respeaker" in line.lower():
+        elif "respeaker" in line_lower:
             card_number = line.split(" ")[1].split(":")[0]
             logging.warning(
                 f"Found ReSpeaker sound card: {card_number}. Please update firmware!"
             )
+            return int(card_number)
+        elif any(kw in line_lower for kw in ("usb pnp", "sss1629", "usb audio")):
+            card_number = line.split(" ")[1].split(":")[0]
+            logging.info(f"Found SSS1629A5 / USB PnP Audio sound card: {card_number}")
             return int(card_number)
 
     logging.warning("Reachy Mini Audio sound card not found. Returning default card")
@@ -113,6 +118,35 @@ def get_respeaker_card_number() -> int:
     except subprocess.CalledProcessError as e:
         logging.error(f"Cannot find sound card: {e}")
         return -1
+
+
+def get_audio_native_rate(card_id: int) -> int:
+    """Return the native sample rate for the detected audio hardware.
+
+    The SSS1629A5 USB Audio module natively operates at 44100 Hz,
+    while the original ReSpeaker XVF3800 chip uses 16000 Hz.
+
+    Args:
+        card_id: ALSA card number (from :func:`get_respeaker_card_number`).
+
+    Returns:
+        int: 44100 for SSS1629A5/USB PnP devices, 16000 for ReSpeaker,
+             or 16000 as a safe default.
+    """
+    try:
+        result = subprocess.run(
+            ["arecord", "-l"], capture_output=True, text=True, check=True
+        )
+        for line in result.stdout.split("\n"):
+            if f"card {card_id}:" in line.lower():
+                line_lower = line.lower()
+                if any(kw in line_lower for kw in ("usb pnp", "sss1629")):
+                    return 44100
+                if "respeaker" in line_lower:
+                    return 16000
+    except Exception:
+        logging.debug("get_audio_native_rate: could not detect hardware, using 16000")
+    return 16000
 
 
 def has_reachymini_asoundrc() -> bool:
@@ -189,6 +223,7 @@ def write_asoundrc_to_home() -> None:
 
     """
     card_id = get_respeaker_card_number()
+    native_rate = get_audio_native_rate(card_id)
     asoundrc_content = f"""
 pcm.!default {{
     type hw
@@ -208,7 +243,7 @@ pcm.reachymini_audio_sink {{
         channels 2
         period_size 256
         buffer_size 1024
-        rate 16000
+        rate {native_rate}
     }}
     bindings {{
         0 0
@@ -222,7 +257,7 @@ pcm.reachymini_audio_src {{
     slave {{
         pcm "hw:{card_id},0"
         channels 2
-        rate 16000
+        rate {native_rate}
         period_size 256
         buffer_size 1024
     }}
